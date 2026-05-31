@@ -1,0 +1,80 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Child Stack - Application Load Balancer, Target Group, and Listener.
+  Receives VPC values as parameters from parent - no ImportValue needed.
+
+Parameters:
+  # Redeclared from parent - same Type: String
+  VpcName:
+    Type: String
+    Description: "Name of the VPC"
+
+  # These come from parent who reads them from VpcStack outputs
+  # Parent passes: !GetAtt VpcStack.Outputs.VPCId
+  VpcId:
+    Type: String
+    Description: "VPC ID passed from parent stack"
+
+  PublicSubnets:
+    Type: String
+    Description: "Comma separated public subnet IDs passed from parent stack"
+
+  LoadBalancerSGId:
+    Type: String
+    Description: "Load Balancer Security Group ID passed from parent stack"
+
+Resources:
+  # ── Application Load Balancer ─────────────────────
+  # Internet facing - sits in public subnets
+  AppLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${VpcName}-alb"
+      Subnets: !Split [",", !Ref PublicSubnets]   # split the comma string into list
+      SecurityGroups:
+        - !Ref LoadBalancerSGId
+      Scheme: internet-facing
+      Type: application
+      IpAddressType: ipv4
+      Tags:
+        - Key: Name
+          Value: !Sub "${VpcName}-alb"
+
+  # ── Target Group ──────────────────────────────────
+  # ALB forwards traffic to EC2 instances via this TG
+  WebTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${VpcName}-tg"
+      VpcId: !Ref VpcId
+      Port: 80
+      Protocol: HTTP
+      TargetType: instance
+      HealthCheckProtocol: HTTP
+      HealthCheckPort: "80"
+      HealthCheckPath: "/"
+      Matcher:
+        HttpCode: 200
+
+  # ── Listener ──────────────────────────────────────
+  # Listens on port 80 and forwards to target group
+  ALBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref AppLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref WebTargetGroup
+
+# ── Outputs ───────────────────────────────────────────
+# No Export needed - parent reads via !GetAtt AlbStack.Outputs.<Key>
+Outputs:
+  LoadBalancerDNS:
+    Description: "DNS name of the ALB"
+    Value: !GetAtt AppLoadBalancer.DNSName
+
+  TargetGroupArn:
+    Description: "ARN of the Target Group"
+    Value: !Ref WebTargetGroup

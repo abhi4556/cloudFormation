@@ -1,0 +1,136 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Root Stack - Orchestrates VPC, ALB, and ASG nested child stacks.
+  Single deploy point. Handles parameter passing between children.
+  NAT Gateway removed - EC2s are private, only reachable via ALB.
+
+Parameters:
+  # ── These are the ONLY params you pass at deploy time ──
+  VpcName:
+    Type: String
+    Description: "Name of the VPC (e.g., MyVPC)"
+
+  VpcCidr:
+    Type: String
+    Default: "10.0.0.0/16"
+
+  PublicSubnet1Cidr:
+    Type: String
+    Default: "10.0.1.0/24"
+
+  PublicSubnet2Cidr:
+    Type: String
+    Default: "10.0.2.0/24"
+
+  PrivateSubnet1Cidr:
+    Type: String
+    Default: "10.0.3.0/24"
+
+  PrivateSubnet2Cidr:
+    Type: String
+    Default: "10.0.4.0/24"
+
+  Hibernate:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: "true = scale EC2s to 0. false = run normally"
+
+  # S3 bucket where child templates are uploaded
+  TemplatesBucket:
+    Type: String
+    Description: "S3 bucket name containing child templates (e.g., my-cfn-templates)"
+
+  # S3 key prefix - folder inside bucket
+  # e.g., if templates are at s3://bucket/nested/vpc-stack.yaml
+  # set this to: nested
+  # if templates are at s3://bucket/vpc-stack.yaml
+  # set this to empty string or omit
+  TemplatesPrefix:
+    Type: String
+    Default: "nested"
+    Description: "Folder prefix inside S3 bucket (leave empty if templates are at bucket root)"
+
+Resources:
+
+  # ── Child Stack 1: VPC ───────────────────────────
+  # Deployed first - no dependencies
+  # Creates: VPC, Subnets, IGW, Route Tables, Security Groups
+  VpcStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      # S3 URL where vpc-stack.yaml is uploaded
+      TemplateURL: !Sub "https://${TemplatesBucket}.s3.amazonaws.com/${TemplatesPrefix}/vpc-stack.yaml"
+      Parameters:
+        # Parent passes its own params down to child
+        # Child MUST have these same params declared with same Type
+        VpcName: !Ref VpcName
+        VpcCidr: !Ref VpcCidr
+        PublicSubnet1Cidr: !Ref PublicSubnet1Cidr
+        PublicSubnet2Cidr: !Ref PublicSubnet2Cidr
+        PrivateSubnet1Cidr: !Ref PrivateSubnet1Cidr
+        PrivateSubnet2Cidr: !Ref PrivateSubnet2Cidr
+      Tags:
+        - Key: Name
+          Value: !Sub "${VpcName}-vpc-stack"
+
+  # ── Child Stack 2: ALB ───────────────────────────
+  # Deployed after VpcStack
+  # CloudFormation knows to wait for VpcStack because
+  # we use !GetAtt VpcStack.Outputs.* below
+  # Creates: ALB, Target Group, Listener
+  AlbStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: !Sub "https://${TemplatesBucket}.s3.amazonaws.com/${TemplatesPrefix}/alb-stack.yaml"
+      Parameters:
+        VpcName: !Ref VpcName
+        # ── This is the key nested stack pattern ──
+        # Parent reads VpcStack output and passes as parameter to AlbStack
+        # AlbStack child does NOT use ImportValue - it just uses !Ref VpcId
+        VpcId: !GetAtt VpcStack.Outputs.VPCId
+        PublicSubnets: !GetAtt VpcStack.Outputs.PublicSubnets
+        LoadBalancerSGId: !GetAtt VpcStack.Outputs.LoadBalancerSGId
+      Tags:
+        - Key: Name
+          Value: !Sub "${VpcName}-alb-stack"
+
+  # ── Child Stack 3: ASG ───────────────────────────
+  # Deployed after both VpcStack and AlbStack
+  # CloudFormation detects this from the !GetAtt references below
+  # Creates: IAM Role, Instance Profile, Launch Template, ASG
+  AsgStack:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: !Sub "https://${TemplatesBucket}.s3.amazonaws.com/${TemplatesPrefix}/asg-stack.yaml"
+      Parameters:
+        VpcName: !Ref VpcName
+        # From VpcStack outputs
+        PrivateSubnets: !GetAtt VpcStack.Outputs.PrivateSubnets
+        WebServerSGId: !GetAtt VpcStack.Outputs.WebServerSGId
+        # From AlbStack outputs
+        TargetGroupArn: !GetAtt AlbStack.Outputs.TargetGroupArn
+        # Hibernate flag passed straight through
+        Hibernate: !Ref Hibernate
+      Tags:
+        - Key: Name
+          Value: !Sub "${VpcName}-asg-stack"
+    # CAPABILITY_IAM is set at root stack deploy command
+    # because AsgStack creates IAM Role + Instance Profile
+
+# ── Root Stack Outputs ────────────────────────────────
+# Bubble up the most useful values to top level
+Outputs:
+  AlbDNS:
+    Description: "ALB DNS - open this in browser to test"
+    Value: !GetAtt AlbStack.Outputs.LoadBalancerDNS
+
+  HibernateStatus:
+    Description: "Current hibernate status"
+    Value: !GetAtt AsgStack.Outputs.HibernateStatus
+
+  VpcId:
+    Description: "VPC ID"
+    Value: !GetAtt VpcStack.Outputs.VPCId

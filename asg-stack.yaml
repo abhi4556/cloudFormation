@@ -1,0 +1,111 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Child Stack - Auto Scaling Group with Launch Template running Apache HTTPD.
+  SSM Session Manager for access. Registered with ALB Target Group.
+  Receives all values as parameters from parent - no ImportValue needed.
+
+Parameters:
+  # Redeclared from parent - same Type: String
+  VpcName:
+    Type: String
+    Description: "Name of the VPC"
+
+  # Comes from parent who reads VpcStack outputs
+  PrivateSubnets:
+    Type: String
+    Description: "Comma separated private subnet IDs passed from parent stack"
+
+  # Comes from parent who reads VpcStack outputs
+  WebServerSGId:
+    Type: String
+    Description: "Web Server Security Group ID passed from parent stack"
+
+  # Comes from parent who reads AlbStack outputs
+  TargetGroupArn:
+    Type: String
+    Description: "ALB Target Group ARN passed from parent stack"
+
+  # Hibernate flag passed from parent
+  Hibernate:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: "Set to true to scale EC2 instances down to 0"
+
+Conditions:
+  IsHibernate: !Equals [!Ref Hibernate, "true"]
+
+Resources:
+  # ── IAM Role ──────────────────────────────────────
+  # Allows EC2 to register with SSM - no SSH keys needed
+  EC2SSMRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  # ── Instance Profile ──────────────────────────────
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref EC2SSMRole
+
+  # ── Launch Template ───────────────────────────────
+  # Defines WHAT each EC2 instance looks like
+  # Changing ImageId here = new LT version, no replacement
+  WebServerLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        InstanceType: t3.micro
+        ImageId: ami-0685bcc683dadb6b9   # Amazon Linux 2023 ap-south-1
+        IamInstanceProfile:
+          Arn: !GetAtt EC2InstanceProfile.Arn
+        SecurityGroupIds:
+          - !Ref WebServerSGId           # uses parameter, not ImportValue
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            sleep 60
+            dnf update -y
+            dnf install -y httpd
+            systemctl enable httpd
+            systemctl start httpd
+            echo "Welcome to CloudFormation" > /var/www/html/index.html
+
+  # ── Auto Scaling Group ────────────────────────────
+  # Manages HOW MANY EC2 instances run
+  # MinSize 0 allows hibernate to scale to zero
+  WebServerASG:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      VPCZoneIdentifier: !Split [",", !Ref PrivateSubnets]
+      MinSize: "0"                                    # must be 0 to allow hibernate
+      MaxSize: "2"
+      DesiredCapacity: !If [IsHibernate, "0", "2"]   # 0 when hibernate, 2 when active
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WebServerLaunchTemplate
+        Version: !GetAtt WebServerLaunchTemplate.LatestVersionNumber
+      TargetGroupARNs:
+        - !Ref TargetGroupArn                         # uses parameter, not ImportValue
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 480
+
+# ── Outputs ───────────────────────────────────────────
+# No Export needed - parent reads via !GetAtt AsgStack.Outputs.<Key>
+Outputs:
+  AutoScalingGroupName:
+    Value: !Ref WebServerASG
+
+  HibernateStatus:
+    Value: !If [IsHibernate, "HIBERNATED - 0 instances", "ACTIVE - 2 instances"]
